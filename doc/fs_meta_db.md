@@ -148,10 +148,12 @@ writing 状态内使用一个简单标记区分写入是否已结束：
 - `rename_path(old_path, new_path)`：仅变更 path 绑定关系，O(1)，引用计数不变。
 - `copy_path(src, target)`：复制绑定关系并增加引用计数。
 - `list_children(path, pos, page_size)`：列出目录下子项。
+- `list_resolved_children(path, pos, page_size)`：基于 resolve_mount 返回“inner_path 子项列表（含可选 ObjId）”或“显式子绑定列表”（二选一）。
 
 ### 6.2 状态与查询
 
 - `get_path_status(path) -> PathStatus`：返回状态与 ObjId 等。
+- `resolve_mount(path) -> MountResolve`：解析完整 path 的挂载点与 inner_path 余段。
 
 ### 6.3 写会话控制（仅元数据）
 
@@ -210,6 +212,27 @@ copy 需要增加引用计数；rename 不变。
 - path state（bound/writing）
 - obj_id（若 committed）
 - lease 信息（如需要对外暴露）
+
+### 8.5 resolve_mount（路径分界）
+
+当调用方只知道一个完整 path 时，fs_meta_db 提供挂载解析：
+
+- “最近挂载点”定义：**在该 path 的所有前缀路径中，状态为 bound 的最长前缀**。
+- 若 path 本身 bound，则 mount_path=path，tail_path 为空。
+- 若仅祖先 bound，则 mount_path=祖先绑定点，tail_path=剩余相对路径。
+- 若不存在 bound 前缀，则返回 PATH_NOT_FOUND。
+
+该接口不解析对象内部结构，只负责分界。
+
+### 8.6 list_resolved_children（inner_path 友好列表）
+
+当调用方需要“目录列举 + inner_path”一致视图时，使用该接口：
+
+1. 若 path 本身为 bound 的 DirObject，相当于 inner_path 为空，返回其 inner_path 子项列表。
+2. 否则若存在显式子绑定，返回显式子绑定列表。
+3. 否则 resolve_mount 到最近挂载点，返回其 inner_path 子项列表。
+
+该接口**不做合并**，返回二选一的结果。若出现“同时存在显式子绑定与 inner_path 子项”的情况，意味着挂载互斥被破坏，应视为数据异常。
 
 ## 9. 对象引用计数与 GC
 
