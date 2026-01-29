@@ -285,6 +285,8 @@ impl FsMetaDb {
         if state != PathState::Bound {
             return Err(NdnError::InvalidState("PATH_BUSY".to_string()));
         }
+        let obj_id_str =
+            obj_id_str.ok_or_else(|| NdnError::InvalidState("OBJ_ID_MISSING".to_string()))?;
 
         self.ensure_path_not_exists(&tx, &target)?;
         self.check_mount_exclusivity(&tx, &target, kind == PathKind::Dir)?;
@@ -948,8 +950,8 @@ impl FsMetaDb {
         &self,
         tx: &Transaction<'_>,
         path: &str,
-    ) -> NdnResult<(String, PathKind, PathState)> {
-        let row: Option<(String, i32, i32)> = tx
+    ) -> NdnResult<(Option<String>, PathKind, PathState)> {
+        let row: Option<(Option<String>, i32, i32)> = tx
             .query_row(
                 "SELECT obj_id, path_type, state FROM paths WHERE path = ?1",
                 params![path],
@@ -1233,6 +1235,14 @@ mod tests {
         erased: Mutex<Vec<String>>,
     }
 
+    struct TestFailDeleter {
+        fail_on: String,
+    }
+
+    struct TestLister {
+        map: HashMap<String, Vec<InnerChild>>,
+    }
+
     impl ObjectDeleter for TestDeleter {
         fn erase_object(&self, obj_id: &ObjId) -> NdnResult<()> {
             let mut erased = self
@@ -1241,6 +1251,22 @@ mod tests {
                 .map_err(|_| NdnError::Internal("deleter lock poisoned".to_string()))?;
             erased.push(obj_id.to_string());
             Ok(())
+        }
+    }
+
+    impl ObjectDeleter for TestFailDeleter {
+        fn erase_object(&self, obj_id: &ObjId) -> NdnResult<()> {
+            if obj_id.to_string() == self.fail_on {
+                return Err(NdnError::Internal("delete failed".to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    impl InnerPathLister for TestLister {
+        fn list_children(&self, root: &ObjId, inner_path: &str) -> NdnResult<Vec<InnerChild>> {
+            let key = format!("{}|{}", root.to_string(), inner_path);
+            Ok(self.map.get(&key).cloned().unwrap_or_default())
         }
     }
 
@@ -1335,6 +1361,47 @@ mod tests {
     }
 
     #[test]
+    fn test_bind_file_invalid_path_segments() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let file = new_obj("test-file", 7);
+
+        let err = db.bind_file("/a/../b", &file).unwrap_err();
+        match err {
+            NdnError::InvalidParam(_) => {}
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        let err = db.bind_file("/a/./b", &file).unwrap_err();
+        match err {
+            NdnError::InvalidParam(_) => {}
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_bind_file_root_path() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let file = new_obj("test-file", 8);
+
+        db.bind_file("/", &file).unwrap();
+        let status = db.get_path_status("/").unwrap();
+        assert_eq!(status.path, "/");
+        assert_eq!(status.state, PathState::Bound);
+
+        cleanup(path);
+    }
+
+    #[test]
     fn test_bind_file_refcount() {
         let resolver = Arc::new(TestResolver {
             map: HashMap::new(),
@@ -1416,6 +1483,44 @@ mod tests {
     }
 
     #[test]
+    fn test_rename_target_exists() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let f1 = new_obj("test-file", 9);
+        let f2 = new_obj("test-file", 10);
+
+        db.bind_file("/a", &f1).unwrap();
+        db.bind_file("/b", &f2).unwrap();
+        let err = db.rename_path("/a", "/b").unwrap_err();
+        match err {
+            NdnError::AlreadyExists(msg) => assert_eq!(msg, "PATH_ALREADY_EXISTS"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_rename_missing_source() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+
+        let err = db.rename_path("/missing", "/new").unwrap_err();
+        match err {
+            NdnError::NotFound(msg) => assert_eq!(msg, "PATH_NOT_FOUND"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
     fn test_copy_increments_refcount() {
         let resolver = Arc::new(TestResolver {
             map: HashMap::new(),
@@ -1428,6 +1533,62 @@ mod tests {
         db.copy_path("/file", "/file2").unwrap();
         assert_eq!(get_refcount(&db, &file), Some(2));
         assert!(path_exists(&db, "/file2"));
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_copy_source_missing() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+
+        let err = db.copy_path("/missing", "/target").unwrap_err();
+        match err {
+            NdnError::NotFound(msg) => assert_eq!(msg, "PATH_NOT_FOUND"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_copy_source_writing() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        db.reserve_write("/file", "buf", 1, 60).unwrap();
+
+        let err = db.copy_path("/file", "/target").unwrap_err();
+        match err {
+            NdnError::InvalidState(msg) => assert_eq!(msg, "PATH_BUSY"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_copy_target_exists() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let file = new_obj("test-file", 11);
+        let file2 = new_obj("test-file", 12);
+
+        db.bind_file("/src", &file).unwrap();
+        db.bind_file("/dst", &file2).unwrap();
+        let err = db.copy_path("/src", "/dst").unwrap_err();
+        match err {
+            NdnError::AlreadyExists(msg) => assert_eq!(msg, "PATH_ALREADY_EXISTS"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
 
         cleanup(path);
     }
@@ -1451,6 +1612,30 @@ mod tests {
         assert_eq!(page1.len(), 2);
         let page2 = db.list_children("/dir", 2, 2).unwrap();
         assert_eq!(page2.len(), 1);
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_list_children_root_and_immediate() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let f1 = new_obj("test-file", 23);
+        let f2 = new_obj("test-file", 24);
+        let f3 = new_obj("test-file", 25);
+
+        db.bind_file("/a", &f1).unwrap();
+        db.bind_file("/b", &f2).unwrap();
+        db.bind_file("/b/c", &f3).unwrap();
+
+        let items = db.list_children("/", 0, 10).unwrap();
+        let paths: HashSet<String> = items.into_iter().map(|v| v.path).collect();
+        assert!(paths.contains("/a"));
+        assert!(paths.contains("/b"));
+        assert!(!paths.contains("/b/c"));
 
         cleanup(path);
     }
@@ -1496,6 +1681,26 @@ mod tests {
     }
 
     #[test]
+    fn test_mount_exclusivity_root_ancestor() {
+        let dir = new_obj("test-dir", 34);
+        let file = new_obj("test-file", 35);
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+
+        db.bind_dir("/", &dir).unwrap();
+        let err = db.bind_file("/file", &file).unwrap_err();
+        match err {
+            NdnError::InvalidState(msg) => assert_eq!(msg, "MOUNT_CONFLICT"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
     fn test_reserve_seal_commit_flow() {
         let resolver = Arc::new(TestResolver {
             map: HashMap::new(),
@@ -1525,6 +1730,25 @@ mod tests {
     }
 
     #[test]
+    fn test_reserve_write_path_exists() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let file = new_obj("test-file", 42);
+
+        db.bind_file("/file", &file).unwrap();
+        let err = db.reserve_write("/file", "buf", 1, 60).unwrap_err();
+        match err {
+            NdnError::AlreadyExists(msg) => assert_eq!(msg, "PATH_ALREADY_EXISTS"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
     fn test_seal_write_conflict() {
         let resolver = Arc::new(TestResolver {
             map: HashMap::new(),
@@ -1543,6 +1767,24 @@ mod tests {
 
         let status = db.get_path_status("/w").unwrap();
         assert_eq!(status.write_open, Some(true));
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_seal_write_session_conflict() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let meta = db.reserve_write("/w", "buf", 10, 60).unwrap();
+
+        let err = db.seal_write("/w", "other", meta.lease.fence).unwrap_err();
+        match err {
+            NdnError::InvalidState(msg) => assert_eq!(msg, "LEASE_CONFLICT"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
 
         cleanup(path);
     }
@@ -1569,6 +1811,29 @@ mod tests {
     }
 
     #[test]
+    fn test_commit_session_conflict() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let file = new_obj("test-file", 43);
+        let meta = db.reserve_write("/w", "buf", 10, 60).unwrap();
+        db.seal_write("/w", &meta.lease.session_id, meta.lease.fence)
+            .unwrap();
+
+        let err = db
+            .commit_binding("/w", &file, "other", meta.lease.fence)
+            .unwrap_err();
+        match err {
+            NdnError::InvalidState(msg) => assert_eq!(msg, "LEASE_CONFLICT"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
     fn test_unbind_writing_path() {
         let resolver = Arc::new(TestResolver {
             map: HashMap::new(),
@@ -1579,6 +1844,154 @@ mod tests {
         db.reserve_write("/w", "buf", 10, 60).unwrap();
         db.unbind_path("/w").unwrap();
         assert!(!path_exists(&db, "/w"));
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_resolve_mount_exact_and_ancestor() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let dir = new_obj("test-dir", 44);
+
+        db.bind_dir("/dir", &dir).unwrap();
+        let exact = db.resolve_mount("/dir").unwrap();
+        assert_eq!(exact.mount_path, "/dir");
+        assert_eq!(exact.tail_path, "");
+        assert_eq!(exact.root_obj_id, dir);
+
+        let nested = db.resolve_mount("/dir/sub").unwrap();
+        assert_eq!(nested.mount_path, "/dir");
+        assert_eq!(nested.tail_path, "sub");
+        assert_eq!(nested.root_obj_id, dir);
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_resolve_mount_not_found_or_writing() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+
+        let err = db.resolve_mount("/missing/path").unwrap_err();
+        match err {
+            NdnError::NotFound(msg) => assert_eq!(msg, "PATH_NOT_FOUND"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        db.reserve_write("/dir", "buf", 1, 60).unwrap();
+        let err = db.resolve_mount("/dir/sub").unwrap_err();
+        match err {
+            NdnError::NotFound(msg) => assert_eq!(msg, "PATH_NOT_FOUND"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_list_resolved_children_explicit() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let f1 = new_obj("test-file", 45);
+        let f2 = new_obj("test-file", 46);
+        let lister = TestLister {
+            map: HashMap::new(),
+        };
+
+        db.bind_file("/dir/a", &f1).unwrap();
+        db.bind_file("/dir/b", &f2).unwrap();
+
+        let children = db.list_resolved_children("/dir", 0, 10, &lister).unwrap();
+        match children {
+            ResolvedChildren::Explicit(items) => {
+                let paths: HashSet<String> = items.into_iter().map(|v| v.path).collect();
+                assert!(paths.contains("/dir/a"));
+                assert!(paths.contains("/dir/b"));
+            }
+            _ => panic!("expected explicit"),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_list_resolved_children_inner() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let dir = new_obj("test-dir", 47);
+
+        db.bind_dir("/dir", &dir).unwrap();
+        let mut map = HashMap::new();
+        map.insert(
+            format!("{}|sub", dir.to_string()),
+            vec![
+                InnerChild {
+                    name: "x".to_string(),
+                    obj_id: None,
+                },
+                InnerChild {
+                    name: "y".to_string(),
+                    obj_id: None,
+                },
+            ],
+        );
+        let lister = TestLister { map };
+
+        let children = db
+            .list_resolved_children("/dir/sub", 0, 10, &lister)
+            .unwrap();
+        match children {
+            ResolvedChildren::Inner {
+                mount_path,
+                root_obj_id,
+                inner_path,
+                children,
+            } => {
+                assert_eq!(mount_path, "/dir");
+                assert_eq!(root_obj_id, dir);
+                assert_eq!(inner_path, "sub");
+                let names: HashSet<String> = children.into_iter().map(|v| v.name).collect();
+                assert!(names.contains("x"));
+                assert!(names.contains("y"));
+            }
+            _ => panic!("expected inner"),
+        }
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_list_resolved_children_path_writing() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let lister = TestLister {
+            map: HashMap::new(),
+        };
+
+        db.reserve_write("/dir", "buf", 1, 60).unwrap();
+        let err = db
+            .list_resolved_children("/dir", 0, 10, &lister)
+            .unwrap_err();
+        match err {
+            NdnError::InvalidState(msg) => assert_eq!(msg, "PATH_BUSY"),
+            _ => panic!("unexpected error: {:?}", err),
+        }
 
         cleanup(path);
     }
@@ -1650,6 +2063,37 @@ mod tests {
     }
 
     #[test]
+    fn test_gc_sweep_delete_failure() {
+        let resolver = Arc::new(TestResolver {
+            map: HashMap::new(),
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+        let f1 = new_obj("test-file", 61);
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO obj_refcount (obj_id, ref_count, last_update) VALUES (?1, 0, 0)",
+                params![f1.to_string()],
+            )
+            .unwrap();
+        }
+
+        let deleter = TestFailDeleter {
+            fail_on: f1.to_string(),
+        };
+        let err = db.gc_sweep_zero_refs(&deleter, 10).unwrap_err();
+        match err {
+            NdnError::Internal(_) => {}
+            _ => panic!("unexpected error: {:?}", err),
+        }
+        assert_eq!(get_refcount(&db, &f1), Some(0));
+
+        cleanup(path);
+    }
+
+    #[test]
     fn test_resolver_failure_aborts_bind() {
         let dir = new_obj("test-dir", 70);
         let mut fail_on = HashSet::new();
@@ -1666,6 +2110,37 @@ mod tests {
             _ => panic!("unexpected error: {:?}", err),
         }
         assert!(!path_exists(&db, "/dir"));
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn test_refcount_overlap_on_rebind() {
+        let d1 = new_obj("test-dir", 80);
+        let d2 = new_obj("test-dir", 81);
+        let f1 = new_obj("test-file", 82);
+        let f2 = new_obj("test-file", 83);
+        let f3 = new_obj("test-file", 84);
+        let mut map = HashMap::new();
+        map.insert(d1.to_string(), vec![f1.clone(), f2.clone()]);
+        map.insert(d2.to_string(), vec![f2.clone(), f3.clone()]);
+        let resolver = Arc::new(TestResolver {
+            map,
+            fail_on: HashSet::new(),
+        });
+        let (db, path) = new_db(resolver);
+
+        db.bind_dir("/dir", &d1).unwrap();
+        assert_eq!(get_refcount(&db, &d1), Some(1));
+        assert_eq!(get_refcount(&db, &f1), Some(1));
+        assert_eq!(get_refcount(&db, &f2), Some(1));
+
+        db.bind_dir("/dir", &d2).unwrap();
+        assert_eq!(get_refcount(&db, &d1), Some(0));
+        assert_eq!(get_refcount(&db, &f1), Some(0));
+        assert_eq!(get_refcount(&db, &f2), Some(1));
+        assert_eq!(get_refcount(&db, &d2), Some(1));
+        assert_eq!(get_refcount(&db, &f3), Some(1));
 
         cleanup(path);
     }
